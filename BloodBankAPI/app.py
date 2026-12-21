@@ -448,14 +448,14 @@ def register():
         if not data:
             return jsonify({"success": False, "message": "No data received"}), 400
 
-        username = str(data.get("username", "")).strip()
-        password = str(data.get("password", ""))
-        name = str(data.get("name", "")).strip()
-        email = str(data.get("email", "")).strip() or None
-        phone = str(data.get("phone", "")).strip() or None
-        blood_group = str(data.get("blood_group", "")).strip().upper() or None
-        city = str(data.get("city", "")).strip() or None
-        requested_role = str(data.get("role", "donor")).strip().lower()
+        username = str(data.get("username") or "").strip()
+        password = str(data.get("password") or "")
+        name = str(data.get("name") or "").strip()
+        email = str(data.get("email") or "").strip() or None
+        phone = str(data.get("phone") or "").strip() or None
+        blood_group = str(data.get("blood_group") or "").strip().upper() or None
+        city = str(data.get("city") or "").strip() or None
+        requested_role = str(data.get("role") or "donor").strip().lower()
 
         if not username or not password or not name:
             return jsonify({
@@ -496,8 +496,8 @@ def register():
                     SELECT user_id
                     FROM users
                     WHERE username=%s
-                       OR (%s IS NOT NULL AND email=%s)
-                       OR (%s IS NOT NULL AND phone=%s)
+                       OR (CAST(%s AS VARCHAR) IS NOT NULL AND email=%s)
+                       OR (CAST(%s AS VARCHAR) IS NOT NULL AND phone=%s)
                     """,
                     (username, email, email, phone, phone),
                 )
@@ -786,8 +786,8 @@ def firebase_auth_exchange():
                 cursor.execute(
                     """
                     SELECT * FROM users
-                    WHERE (%s IS NOT NULL AND phone=%s)
-                       OR (%s IS NOT NULL AND email=%s)
+                    WHERE (CAST(%s AS VARCHAR) IS NOT NULL AND phone=%s)
+                       OR (CAST(%s AS VARCHAR) IS NOT NULL AND email=%s)
                     LIMIT 1
                     """,
                     (phone, phone, email, email),

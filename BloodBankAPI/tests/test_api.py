@@ -716,3 +716,49 @@ def test_login_brute_force_lockout_generic_errors_and_reset(client):
     ctx_unlock, _, _ = _mock_pg_context(fetchone_vals=dict(user_row))
     with patch("app.get_connection", ctx_unlock):
         assert client.post("/login", json={"username": "alice", "password": "CorrectPass#123"}).status_code == 200
+
+
+def test_register_duplicate_check_casts_nullable_params_and_handles_conflicts(client):
+    # Verify SQL uses explicit CAST(%s AS VARCHAR) IS NOT NULL (never untyped %s IS NOT NULL)
+    ctx_ok, conn_ok, cur_ok = _mock_pg_context(fetchone_vals=[None, {"user_id": 21}])
+    with patch("app.get_connection", ctx_ok):
+        res = client.post(
+            "/register",
+            json={
+                "username": "nullable_user",
+                "password": "StrongPassword123",
+                "name": "Nullable User",
+                "email": None,
+                "phone": None,
+            },
+        )
+        assert res.status_code == 201
+        dup_sql, dup_params = cur_ok.execute.call_args_list[0][0]
+        assert "CAST(%s AS VARCHAR) IS NOT NULL" in dup_sql
+        assert dup_params == ("nullable_user", None, None, None, None)
+
+    # Verify duplicate username/email/phone returns 409
+    ctx_dup, conn_dup, _ = _mock_pg_context(fetchone_vals={"user_id": 5})
+    with patch("app.get_connection", ctx_dup):
+        res_dup = client.post(
+            "/register",
+            json={
+                "username": "existing_user",
+                "password": "StrongPassword123",
+                "name": "Dup User",
+                "email": "dup@example.com",
+                "phone": "9876543210",
+            },
+        )
+        assert res_dup.status_code == 409
+        assert "already exists" in res_dup.get_json()["message"]
+        conn_dup.commit.assert_not_called()
+
+
+def test_no_untyped_is_not_null_parameters_in_app():
+    import re
+    app_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "app.py"))
+    with open(app_path, "r", encoding="utf-8") as f:
+        src = f.read()
+    # Match '%s IS NOT NULL' not preceded by 'CAST(' / 'AS VARCHAR)'
+    assert not re.search(r"(?<!AS VARCHAR\))\s*%s\s+IS\s+NOT\s+NULL", src)
