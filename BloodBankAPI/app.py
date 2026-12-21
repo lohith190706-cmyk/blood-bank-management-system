@@ -1002,39 +1002,38 @@ def inventory():
     try:
         with get_connection() as conn:
             with conn.cursor() as cursor:
-                try:
-                    cursor.execute("SELECT * FROM blood_inventory ORDER BY inventory_id ASC")
-                    data = cursor.fetchall()
-                    if data:
-                        for item in data:
-                            if item.get("expiry_date"):
-                                item["expiry_date"] = str(item["expiry_date"])
-                        return jsonify(data), 200
-                except Exception:
-                    conn.rollback()
-
                 cursor.execute(
                     """
                     SELECT
+                        inventory_id,
                         blood_group,
-                        COUNT(*) AS units_available
-                    FROM donors
-                    WHERE blood_group IS NOT NULL
-                      AND blood_group != ''
-                    GROUP BY blood_group
-                    ORDER BY blood_group
+                        COALESCE(units_available, 0) AS units_available,
+                        expiry_date,
+                        CASE
+                            WHEN expiry_date IS NULL THEN 'Unknown expiry'
+                            WHEN expiry_date < CURRENT_DATE THEN 'Expired'
+                            ELSE 'Valid'
+                        END AS stock_status
+                    FROM blood_inventory
+                    ORDER BY inventory_id ASC
                     """
                 )
-                data = cursor.fetchall()
+                data = cursor.fetchall() or []
+
+        for item in data:
+            if item.get("expiry_date"):
+                item["expiry_date"] = str(item["expiry_date"])
 
         return jsonify(data), 200
 
     except Exception:
         logger.exception("INVENTORY ERROR")
-        return jsonify({"success": False, "message": "Failed to load inventory"}), 500
+        return jsonify({
+            "success": False,
+            "message": "Failed to load inventory",
+        }), 500
 
 
-# ============================================================
 # BLOOD REQUESTS ENDPOINTS
 # ============================================================
 
@@ -1206,15 +1205,23 @@ def reports():
 
                 cursor.execute(
                     """
-                    SELECT blood_group, COUNT(*) AS units_available
-                    FROM donors
-                    WHERE blood_group IS NOT NULL AND blood_group != ''
+                    SELECT
+                        blood_group,
+                        COALESCE(SUM(units_available), 0) AS units_available
+                    FROM blood_inventory
+                    WHERE expiry_date >= CURRENT_DATE
+                      AND blood_group IS NOT NULL
+                      AND blood_group != ''
                     GROUP BY blood_group
+                    ORDER BY blood_group
                     """
                 )
                 blood_groups = cursor.fetchall() or []
 
-        total_units = sum(int(bg.get("units_available", 0)) for bg in blood_groups)
+        total_units = sum(
+            int(bg.get("units_available") or 0)
+            for bg in blood_groups
+        )
 
         return jsonify({
             "success": True,
@@ -1228,10 +1235,12 @@ def reports():
 
     except Exception:
         logger.exception("REPORTS ERROR")
-        return jsonify({"success": False, "message": "Failed to load reports"}), 500
+        return jsonify({
+            "success": False,
+            "message": "Failed to load reports",
+        }), 500
 
 
-# ============================================================
 # ENTRYPOINT (LOCAL DEV ONLY; PROD USES GUNICORN)
 # ============================================================
 

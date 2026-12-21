@@ -207,15 +207,46 @@ def test_blood_request_uses_current_date_returning_and_safe_fk(client):
 
 
 def test_inventory_and_reports(client):
-    ctx_inv, _, _ = _mock_pg_context(fetchall_vals=[
-        {"inventory_id": 1, "blood_group": "O+", "units_available": 4, "expiry_date": date(2026, 12, 31)},
+    ctx_inv, _, cursor_inv = _mock_pg_context(fetchall_vals=[
+        {
+            "inventory_id": 1,
+            "blood_group": "A+",
+            "units_available": 50,
+            "expiry_date": date(2026, 12, 31),
+            "stock_status": "Valid",
+        },
+        {
+            "inventory_id": 2,
+            "blood_group": "B+",
+            "units_available": 2,
+            "expiry_date": date(2026, 6, 21),
+            "stock_status": "Expired",
+        },
+        {
+            "inventory_id": 3,
+            "blood_group": "O+",
+            "units_available": 0,
+            "expiry_date": None,
+            "stock_status": "Unknown expiry",
+        },
     ])
+
     with patch("app.get_connection", ctx_inv):
         inv_res = client.get("/inventory")
         assert inv_res.status_code == 200
-        assert inv_res.get_json()[0]["expiry_date"] == "2026-12-31"
 
-    ctx_rep, _, _ = _mock_pg_context(
+        inventory_data = inv_res.get_json()
+        assert len(inventory_data) == 3
+        assert inventory_data[0]["stock_status"] == "Valid"
+        assert inventory_data[0]["expiry_date"] == "2026-12-31"
+        assert inventory_data[1]["stock_status"] == "Expired"
+        assert inventory_data[2]["stock_status"] == "Unknown expiry"
+
+        sql = cursor_inv.execute.call_args[0][0]
+        assert "blood_inventory" in sql
+        assert "CURRENT_DATE" in sql
+
+    ctx_rep, _, cursor_rep = _mock_pg_context(
         fetchone_vals=[
             {"total_donors": 8},
             {"total_requests": 3},
@@ -223,18 +254,28 @@ def test_inventory_and_reports(client):
             {"approved_requests": 1},
         ],
         fetchall_vals=[
-            {"blood_group": "O+", "units_available": 5},
-            {"blood_group": "A+", "units_available": 3},
+            {"blood_group": "A+", "units_available": 50},
+            {"blood_group": "B+", "units_available": 40},
+            {"blood_group": "O+", "units_available": 60},
         ],
     )
+
     with patch("app.get_connection", ctx_rep):
         rep_res = client.get("/reports")
         assert rep_res.status_code == 200
+
         data = rep_res.get_json()
+
         assert data["total_donors"] == 8
         assert data["total_requests"] == 3
-        assert data["total_units"] == 8
+        assert data["pending_requests"] == 2
+        assert data["approved_requests"] == 1
+        assert data["total_units"] == 150
 
+        sql = cursor_rep.execute.call_args_list[4][0][0]
+        assert "SUM(units_available)" in sql
+        assert "FROM blood_inventory" in sql
+        assert "CURRENT_DATE" in sql
 
 def test_firebase_auth_requires_id_token(client):
     assert client.post("/api/v1/auth/firebase", json={}).status_code == 400
