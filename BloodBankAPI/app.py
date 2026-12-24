@@ -1,6 +1,7 @@
 import hashlib
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -308,6 +309,10 @@ def _mask_address(address: str | None) -> str | None:
     parts = [p.strip() for p in address.split(",") if p.strip()]
     if len(parts) >= 2:
         return parts[-1]
+    single = re.sub(r"\s+", " ", address).strip()
+    # Keep coarse city-only entries searchable while masking street addresses with house/unit numbers.
+    if single and not re.search(r"\d", single) and len(single) <= 40:
+        return single
     return "Protected (login as authorized staff)"
 
 
@@ -957,25 +962,47 @@ def search_donor(blood_group: str):
                 "message": "Invalid blood group",
             }), 400
 
+        city_query = re.sub(r"\s+", " ", request.args.get("city", "")).strip()
+
         with get_connection() as conn:
             with conn.cursor() as cursor:
-                cursor.execute(
-                    """
-                    SELECT
-                        donor_id,
-                        name,
-                        age,
-                        gender,
-                        blood_group,
-                        phone,
-                        address,
-                        last_donation_date
-                    FROM donors
-                    WHERE UPPER(blood_group)=%s
-                    ORDER BY donor_id DESC
-                    """,
-                    (normalized_group,),
-                )
+                if city_query:
+                    cursor.execute(
+                        """
+                        SELECT
+                            donor_id,
+                            name,
+                            age,
+                            gender,
+                            blood_group,
+                            phone,
+                            address,
+                            last_donation_date
+                        FROM donors
+                        WHERE UPPER(blood_group)=%s
+                          AND LOWER(COALESCE(address, '')) LIKE %s
+                        ORDER BY donor_id DESC
+                        """,
+                        (normalized_group, f"%{city_query.lower()}%"),
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        SELECT
+                            donor_id,
+                            name,
+                            age,
+                            gender,
+                            blood_group,
+                            phone,
+                            address,
+                            last_donation_date
+                        FROM donors
+                        WHERE UPPER(blood_group)=%s
+                        ORDER BY donor_id DESC
+                        """,
+                        (normalized_group,),
+                    )
                 data = cursor.fetchall()
 
         current_user = _get_optional_access_user()

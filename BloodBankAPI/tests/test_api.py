@@ -762,3 +762,84 @@ def test_no_untyped_is_not_null_parameters_in_app():
         src = f.read()
     # Match '%s IS NOT NULL' not preceded by 'CAST(' / 'AS VARCHAR)'
     assert not re.search(r"(?<!AS VARCHAR\))\s*%s\s+IS\s+NOT\s+NULL", src)
+
+
+def test_search_donor_city_filtering_and_privacy_masking(client):
+    mysore_city_donor = {
+        "donor_id": 31,
+        "name": "Kiran",
+        "age": 25,
+        "gender": "Male",
+        "blood_group": "B+",
+        "phone": "9876543210",
+        "address": "Mysore",
+        "last_donation_date": date(2026, 3, 1),
+    }
+    mysore_street_donor = {
+        "donor_id": 32,
+        "name": "Asha",
+        "age": 27,
+        "gender": "Female",
+        "blood_group": "B+",
+        "phone": "9123456789",
+        "address": "42 Main Street, Mysore",
+        "last_donation_date": None,
+    }
+    private_street_only = {
+        "donor_id": 33,
+        "name": "Vikram",
+        "age": 30,
+        "gender": "Male",
+        "blood_group": "B+",
+        "phone": "9000000001",
+        "address": "42 Main Street",
+        "last_donation_date": None,
+    }
+
+    # 1. Blood-group-only search (empty city) preserves city-only & masks street/phone
+    ctx_all, _, cur_all = _mock_pg_context(
+        fetchall_vals=[dict(mysore_city_donor), dict(mysore_street_donor), dict(private_street_only)]
+    )
+    with patch("app.get_connection", ctx_all):
+        res = client.get("/search_donor/B+")
+        assert res.status_code == 200
+        rows = res.get_json()
+        assert len(rows) == 3
+        assert rows[0]["address"] == "Mysore"
+        assert rows[0]["phone"] == "******3210"
+        assert rows[1]["address"] == "Mysore"
+        assert rows[2]["address"] == "Protected (login as authorized staff)"
+        sql_all, params_all = cur_all.execute.call_args[0]
+        assert "LIKE" not in sql_all
+        assert params_all == ("B+",)
+
+    # 2. Blood-group + case-insensitive & repeated-space city search
+    ctx_city, _, cur_city = _mock_pg_context(fetchall_vals=[dict(mysore_city_donor)])
+    with patch("app.get_connection", ctx_city):
+        res_city = client.get("/search_donor/B+?city=%20%20mYsOrE%20%20")
+        assert res_city.status_code == 200
+        assert res_city.get_json()[0]["address"] == "Mysore"
+        sql_city, params_city = cur_city.execute.call_args[0]
+        assert "LOWER(COALESCE(address, '')) LIKE %s" in sql_city
+        assert params_city == ("B+", "%mysore%")
+
+    # 3. Partial city search
+    ctx_partial, _, cur_partial = _mock_pg_context(fetchall_vals=[dict(mysore_city_donor)])
+    with patch("app.get_connection", ctx_partial):
+        res_partial = client.get("/search_donor/B+?city=Mys")
+        assert res_partial.status_code == 200
+        assert cur_partial.execute.call_args[0][1] == ("B+", "%mys%")
+
+    # 4. Whitespace-only city behaves like empty city search
+    ctx_ws, _, cur_ws = _mock_pg_context(fetchall_vals=[dict(mysore_city_donor)])
+    with patch("app.get_connection", ctx_ws):
+        res_ws = client.get("/search_donor/B+?city=%20%20%20")
+        assert res_ws.status_code == 200
+        assert "LIKE" not in cur_ws.execute.call_args[0][0]
+
+    # 5. City with no matching donors returns empty list
+    ctx_none, _, _ = _mock_pg_context(fetchall_vals=[[]])
+    with patch("app.get_connection", ctx_none):
+        res_none = client.get("/search_donor/B+?city=Atlantis")
+        assert res_none.status_code == 200
+        assert res_none.get_json() == []
