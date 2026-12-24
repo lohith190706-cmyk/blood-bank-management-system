@@ -843,3 +843,204 @@ def test_search_donor_city_filtering_and_privacy_masking(client):
         res_none = client.get("/search_donor/B+?city=Atlantis")
         assert res_none.status_code == 200
         assert res_none.get_json() == []
+
+
+def test_blood_request_create_and_role_scoped_visibility(client):
+    # Unauthenticated GET /requests -> 401
+    assert client.get("/requests").status_code == 401
+
+    donor_tok = api_module.create_access_token({"user_id": 5, "username": "u5", "role": "donor"})
+    ctx_create, conn_c, cur_c = _mock_pg_context(fetchone_vals={"request_id": 88})
+    with patch("app.get_connection", ctx_create):
+        res = client.post(
+            "/request_blood",
+            headers={"Authorization": f"Bearer {donor_tok}"},
+            json={
+                "blood_group": "O+",
+                "units_required": 2,
+                "hospital_name": "Apollo Hospital",
+                "city": "Mysore",
+                "urgency": "Emergency",
+            },
+        )
+        assert res.status_code == 201
+        assert res.get_json()["request_id"] == 88
+        sql, params = cur_c.execute.call_args_list[0][0]
+        assert "hospital_name, city, urgency" in sql
+        assert params[4:7] == ("Apollo Hospital", "Mysore", "Emergency")
+        conn_c.commit.assert_called_once()
+
+    # Non-staff sees only own requests (WHERE user_id=%s)
+    ctx_own, _, cur_own = _mock_pg_context(fetchall_vals=[[{"request_id": 88, "user_id": 5}]])
+    with patch("app.get_connection", ctx_own):
+        res_own = client.get("/requests", headers={"Authorization": f"Bearer {donor_tok}"})
+        assert res_own.status_code == 200
+        assert "WHERE user_id=%s" in cur_own.execute.call_args[0][0]
+        assert cur_own.execute.call_args[0][1] == (5,)
+
+    # Staff sees all requests ordered by urgency
+    staff_tok = api_module.create_access_token({"user_id": 1, "username": "admin", "role": "admin"})
+    ctx_staff, _, cur_staff = _mock_pg_context(fetchall_vals=[[{"request_id": 88}, {"request_id": 1}]])
+    with patch("app.get_connection", ctx_staff):
+        res_staff = client.get("/requests", headers={"Authorization": f"Bearer {staff_tok}"})
+        assert res_staff.status_code == 200
+        assert "CASE urgency" in cur_staff.execute.call_args[0][0]
+
+
+def test_blood_request_approval_inventory_deduction_and_fulfillment(client):
+    staff_tok = api_module.create_access_token({"user_id": 1, "username": "admin", "role": "admin"})
+    donor_tok = api_module.create_access_token({"user_id": 5, "username": "u5", "role": "donor"})
+
+    pending_req = {
+        "request_id": 10,
+        "user_id": 5,
+        "blood_group": "O+",
+        "units_required": 3,
+        "status": "Pending",
+        "inventory_deducted": False,
+    }
+
+    # Unauthorized non-staff cannot approve
+    ctx_unauth, _, _ = _mock_pg_context(fetchone_vals=dict(pending_req))
+    with patch("app.get_connection", ctx_unauth):
+        assert client.put(
+            "/request/10/status",
+            headers={"Authorization": f"Bearer {donor_tok}"},
+            json={"status": "Approved"},
+        ).status_code == 403
+
+    # Approve deducts FEFO non-expired inventory inside transaction and locks rows (FOR UPDATE)
+    stock_rows = [
+        {"inventory_id": 1, "units_available": 2, "expiry_date": date(2027, 1, 10)},
+        {"inventory_id": 2, "units_available": 5, "expiry_date": date(2027, 2, 10)},
+    ]
+    ctx_app, conn_app, cur_app = _mock_pg_context(
+        fetchone_vals=dict(pending_req),
+        fetchall_vals=[stock_rows],
+    )
+    with patch("app.get_connection", ctx_app):
+        res_app = client.put(
+            "/request/10/status",
+            headers={"Authorization": f"Bearer {staff_tok}"},
+            json={"status": "Approved"},
+        )
+        assert res_app.status_code == 200
+        # Verify FOR UPDATE used on both blood_requests and blood_inventory + expired filter
+        req_lock_sql = cur_app.execute.call_args_list[0][0][0]
+        inv_lock_sql = cur_app.execute.call_args_list[1][0][0]
+        assert "FOR UPDATE" in req_lock_sql
+        assert "FOR UPDATE" in inv_lock_sql
+        assert "expiry_date >= CURRENT_DATE" in inv_lock_sql
+        # Deducted 2 from id=1 (remaining 0) and 1 from id=2 (remaining 4)
+        assert cur_app.execute.call_args_list[2][0][1] == (0, 1)
+        assert cur_app.execute.call_args_list[3][0][1] == (4, 2)
+        assert "inventory_deducted=TRUE" in cur_app.execute.call_args_list[4][0][0]
+        conn_app.commit.assert_called_once()
+
+    # Fulfilling an Approved request does NOT deduct inventory again
+    approved_req = {**pending_req, "status": "Approved", "inventory_deducted": True}
+    ctx_ful, conn_ful, cur_ful = _mock_pg_context(fetchone_vals=approved_req)
+    with patch("app.get_connection", ctx_ful):
+        res_ful = client.put(
+            "/request/10/status",
+            headers={"Authorization": f"Bearer {staff_tok}"},
+            json={"status": "Fulfilled"},
+        )
+        assert res_ful.status_code == 200
+        executed = " ".join(c[0][0] for c in cur_ful.execute.call_args_list)
+        assert "UPDATE blood_inventory" not in executed
+        conn_ful.commit.assert_called_once()
+
+    # Duplicate approval on already Approved request rejected with 400
+    ctx_dup, conn_dup, _ = _mock_pg_context(fetchone_vals=approved_req)
+    with patch("app.get_connection", ctx_dup):
+        res_dup = client.put(
+            "/request/10/status",
+            headers={"Authorization": f"Bearer {staff_tok}"},
+            json={"status": "Approved"},
+        )
+        assert res_dup.status_code == 400
+        conn_dup.commit.assert_not_called()
+
+
+def test_blood_request_insufficient_inventory_reject_cancel_and_rollback(client):
+    staff_tok = api_module.create_access_token({"user_id": 1, "username": "admin", "role": "admin"})
+    owner_tok = api_module.create_access_token({"user_id": 5, "username": "u5", "role": "donor"})
+    other_tok = api_module.create_access_token({"user_id": 9, "username": "u9", "role": "donor"})
+
+    pending_req = {
+        "request_id": 11,
+        "user_id": 5,
+        "blood_group": "AB-",
+        "units_required": 4,
+        "status": "Pending",
+        "inventory_deducted": False,
+    }
+
+    # Insufficient / expired inventory (query returns 1 unit < 4 required) -> 409 & rollback
+    ctx_insuff, conn_insuff, _ = _mock_pg_context(
+        fetchone_vals=dict(pending_req),
+        fetchall_vals=[[{"inventory_id": 7, "units_available": 1, "expiry_date": date(2027, 1, 1)}]],
+    )
+    with patch("app.get_connection", ctx_insuff):
+        res_ins = client.put(
+            "/request/11/status",
+            headers={"Authorization": f"Bearer {staff_tok}"},
+            json={"status": "Approved"},
+        )
+        assert res_ins.status_code == 409
+        assert "Insufficient non-expired" in res_ins.get_json()["message"]
+        conn_insuff.rollback.assert_called()
+        conn_insuff.commit.assert_not_called()
+
+    # Reject by staff
+    ctx_rej, conn_rej, _ = _mock_pg_context(fetchone_vals=dict(pending_req))
+    with patch("app.get_connection", ctx_rej):
+        assert client.put(
+            "/request/11/status",
+            headers={"Authorization": f"Bearer {staff_tok}"},
+            json={"status": "Rejected"},
+        ).status_code == 200
+        conn_rej.commit.assert_called_once()
+
+    # Cancel by non-owner forbidden (403); cancel by owner succeeds (200)
+    ctx_other, _, _ = _mock_pg_context(fetchone_vals=dict(pending_req))
+    with patch("app.get_connection", ctx_other):
+        assert client.put(
+            "/request/11/status",
+            headers={"Authorization": f"Bearer {other_tok}"},
+            json={"status": "Cancelled"},
+        ).status_code == 403
+
+    ctx_cancel, conn_cancel, _ = _mock_pg_context(fetchone_vals=dict(pending_req))
+    with patch("app.get_connection", ctx_cancel):
+        assert client.put(
+            "/request/11/status",
+            headers={"Authorization": f"Bearer {owner_tok}"},
+            json={"status": "Cancelled"},
+        ).status_code == 200
+        conn_cancel.commit.assert_called_once()
+
+    # DB failure during deduction rolls back cleanly and returns 500
+    ctx_err, conn_err, cur_err = _mock_pg_context(
+        fetchone_vals=dict(pending_req),
+        fetchall_vals=[[{"inventory_id": 7, "units_available": 5, "expiry_date": date(2027, 1, 1)}]],
+    )
+    orig_exec = cur_err.execute
+    call_n = {"n": 0}
+
+    def _boom_on_update(sql, params=None):
+        call_n["n"] += 1
+        if call_n["n"] == 3:
+            raise RuntimeError("Simulated DB failure")
+        return orig_exec(sql, params)
+
+    cur_err.execute.side_effect = _boom_on_update
+    with patch("app.get_connection", ctx_err):
+        res_err = client.put(
+            "/request/11/status",
+            headers={"Authorization": f"Bearer {staff_tok}"},
+            json={"status": "Approved"},
+        )
+        assert res_err.status_code == 500
+        conn_err.commit.assert_not_called()

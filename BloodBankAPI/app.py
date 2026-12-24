@@ -59,17 +59,20 @@ JWT_REFRESH_EXPIRES_DAYS = int(os.getenv("JWT_REFRESH_EXPIRES_DAYS", "7"))
 VALID_ROLES = {"donor", "recipient", "hospital", "blood_bank", "admin", "user"}
 STAFF_ROLES = {"admin", "blood_bank", "hospital"}
 VALID_BLOOD_GROUPS = {"A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"}
+VALID_URGENCY_LEVELS = {"Normal", "Urgent", "Emergency"}
 ALLOWED_REQUEST_STATUSES = {
     "Pending",
-    "Verified",
-    "Donor Found",
-    "Accepted",
     "Approved",
-    "Fulfilled",
-    "Completed",
-    "Cancelled",
     "Rejected",
-    "Expired",
+    "Fulfilled",
+    "Cancelled",
+}
+VALID_STATUS_TRANSITIONS = {
+    "Pending": {"Approved", "Rejected", "Cancelled"},
+    "Approved": {"Fulfilled"},
+    "Rejected": set(),
+    "Fulfilled": set(),
+    "Cancelled": set(),
 }
 
 _raw_origins = os.getenv(
@@ -1074,15 +1077,36 @@ def request_blood():
         if not data:
             return jsonify({"success": False, "message": "No data received"}), 400
 
-        blood_group = str(data.get("blood_group", "")).strip().upper()
+        blood_group = str(data.get("blood_group") or "").strip().upper()
         units_required = data.get("units_required")
         raw_recipient_id = data.get("recipient_id")
+        hospital_name = str(data.get("hospital_name") or "").strip() or None
+        city = str(data.get("city") or "").strip() or None
+        urgency = str(data.get("urgency") or "Normal").strip().capitalize()
         current_user_id = int(g.current_user["sub"])
 
         if not blood_group or blood_group not in VALID_BLOOD_GROUPS:
             return jsonify({
                 "success": False,
                 "message": "Valid blood group is required",
+            }), 400
+
+        if urgency not in VALID_URGENCY_LEVELS:
+            return jsonify({
+                "success": False,
+                "message": "Urgency must be Normal, Urgent or Emergency",
+            }), 400
+
+        if hospital_name and len(hospital_name) > 150:
+            return jsonify({
+                "success": False,
+                "message": "Hospital name must be 150 characters or fewer",
+            }), 400
+
+        if city and len(city) > 100:
+            return jsonify({
+                "success": False,
+                "message": "City must be 100 characters or fewer",
             }), 400
 
         if units_required is None:
@@ -1120,8 +1144,8 @@ def request_blood():
                 cursor.execute(
                     """
                     INSERT INTO blood_requests
-                    (recipient_id, user_id, blood_group, units_required, request_date, status)
-                    VALUES (%s,%s,%s,%s,CURRENT_DATE,%s)
+                    (recipient_id, user_id, blood_group, units_required, hospital_name, city, urgency, request_date, status, inventory_deducted)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,CURRENT_DATE,%s,%s)
                     RETURNING request_id
                     """,
                     (
@@ -1129,7 +1153,11 @@ def request_blood():
                         current_user_id,
                         blood_group,
                         units_required,
+                        hospital_name,
+                        city,
+                        urgency,
                         "Pending",
+                        False,
                     ),
                 )
                 request_id = cursor.fetchone()["request_id"]
@@ -1151,16 +1179,45 @@ def request_blood():
 
 @app.route("/requests", methods=["GET"])
 @app.route("/api/v1/requests", methods=["GET"])
+@require_auth
 def requests_list():
+    current_user_id = int(g.current_user["sub"])
+    role = str(g.current_user.get("role", "")).lower()
+    is_staff = role in STAFF_ROLES
+
     try:
         with get_connection() as conn:
             with conn.cursor() as cursor:
-                cursor.execute("SELECT * FROM blood_requests ORDER BY request_id DESC")
+                if is_staff:
+                    cursor.execute(
+                        """
+                        SELECT *
+                        FROM blood_requests
+                        ORDER BY
+                            CASE urgency
+                                WHEN 'Emergency' THEN 0
+                                WHEN 'Urgent' THEN 1
+                                ELSE 2
+                            END,
+                            request_id DESC
+                        """
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        SELECT *
+                        FROM blood_requests
+                        WHERE user_id=%s
+                        ORDER BY request_id DESC
+                        """,
+                        (current_user_id,),
+                    )
                 data = cursor.fetchall()
 
         for item in data:
-            if item.get("request_date"):
-                item["request_date"] = str(item["request_date"])
+            for dt_field in ("request_date", "reviewed_at", "updated_at"):
+                if item.get(dt_field):
+                    item[dt_field] = str(item[dt_field])
 
         return jsonify(data), 200
 
@@ -1171,13 +1228,17 @@ def requests_list():
 
 @app.route("/request/<int:request_id>/status", methods=["PUT"])
 @app.route("/api/v1/requests/<int:request_id>/status", methods=["PUT"])
-@require_roles("admin", "blood_bank", "hospital")
+@require_auth
 def update_request_status(request_id: int):
+    current_user_id = int(g.current_user["sub"])
+    role = str(g.current_user.get("role", "")).lower()
+    is_staff = role in STAFF_ROLES
+
     try:
         data = request.get_json(silent=True) or {}
-        status = str(data.get("status", "")).strip()
+        new_status = str(data.get("status") or "").strip().capitalize()
 
-        if status not in ALLOWED_REQUEST_STATUSES:
+        if new_status not in ALLOWED_REQUEST_STATUSES:
             return jsonify({
                 "success": False,
                 "message": "Invalid status value",
@@ -1186,16 +1247,110 @@ def update_request_status(request_id: int):
         with get_connection() as conn:
             with conn.cursor() as cursor:
                 cursor.execute(
-                    "UPDATE blood_requests SET status=%s WHERE request_id=%s",
-                    (status, request_id),
+                    "SELECT * FROM blood_requests WHERE request_id=%s FOR UPDATE",
+                    (request_id,),
                 )
-                if cursor.rowcount == 0:
+                req = cursor.fetchone()
+                if not req:
                     return jsonify({"success": False, "message": "Request not found"}), 404
+
+                if new_status == "Cancelled":
+                    if not is_staff and req.get("user_id") != current_user_id:
+                        return jsonify({"success": False, "message": "Insufficient permissions"}), 403
+                elif not is_staff:
+                    return jsonify({"success": False, "message": "Insufficient permissions"}), 403
+
+                current_status = str(req.get("status") or "Pending")
+                allowed_next = VALID_STATUS_TRANSITIONS.get(current_status, set())
+                if new_status not in allowed_next:
+                    return jsonify({
+                        "success": False,
+                        "message": f"Invalid status transition from {current_status} to {new_status}",
+                    }), 400
+
+                if new_status == "Approved":
+                    if req.get("inventory_deducted"):
+                        return jsonify({
+                            "success": False,
+                            "message": "Inventory already deducted for this request",
+                        }), 409
+
+                    units_needed = int(req.get("units_required") or 0)
+                    blood_group = str(req.get("blood_group") or "").strip().upper()
+                    cursor.execute(
+                        """
+                        SELECT inventory_id, COALESCE(units_available, 0) AS units_available, expiry_date
+                        FROM blood_inventory
+                        WHERE UPPER(blood_group)=%s
+                          AND COALESCE(units_available, 0) > 0
+                          AND (expiry_date IS NULL OR expiry_date >= CURRENT_DATE)
+                        ORDER BY expiry_date ASC NULLS LAST, inventory_id ASC
+                        FOR UPDATE
+                        """,
+                        (blood_group,),
+                    )
+                    stock_rows = cursor.fetchall() or []
+                    total_available = sum(int(r.get("units_available") or 0) for r in stock_rows)
+                    if total_available < units_needed:
+                        conn.rollback()
+                        return jsonify({
+                            "success": False,
+                            "message": f"Insufficient non-expired {blood_group} inventory ({total_available} available, {units_needed} required)",
+                        }), 409
+
+                    remaining = units_needed
+                    for stock in stock_rows:
+                        if remaining <= 0:
+                            break
+                        avail = int(stock.get("units_available") or 0)
+                        deduct = min(avail, remaining)
+                        cursor.execute(
+                            "UPDATE blood_inventory SET units_available=%s WHERE inventory_id=%s",
+                            (avail - deduct, stock["inventory_id"]),
+                        )
+                        remaining -= deduct
+
+                    cursor.execute(
+                        """
+                        UPDATE blood_requests
+                        SET status='Approved',
+                            inventory_deducted=TRUE,
+                            reviewed_by=%s,
+                            reviewed_at=NOW(),
+                            updated_at=NOW()
+                        WHERE request_id=%s
+                        """,
+                        (current_user_id, request_id),
+                    )
+                elif new_status in ("Rejected", "Fulfilled"):
+                    cursor.execute(
+                        """
+                        UPDATE blood_requests
+                        SET status=%s,
+                            reviewed_by=%s,
+                            reviewed_at=NOW(),
+                            updated_at=NOW()
+                        WHERE request_id=%s
+                        """,
+                        (new_status, current_user_id, request_id),
+                    )
+                else:
+                    # Cancelled by requester or staff (only valid from Pending)
+                    cursor.execute(
+                        """
+                        UPDATE blood_requests
+                        SET status='Cancelled',
+                            updated_at=NOW()
+                        WHERE request_id=%s
+                        """,
+                        (request_id,),
+                    )
             conn.commit()
 
         return jsonify({
             "success": True,
-            "message": "Request status updated successfully",
+            "message": f"Request status updated to {new_status}",
+            "status": new_status,
         }), 200
 
     except Exception:
